@@ -8,56 +8,65 @@ on:
   schedule:
     - cron: "0 */12 * * *"
 
+concurrency:
+  group: update-rules
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
-
-      - name: Set git config
-        run: |
-          git config --global user.name "GitHub Actions"
-          git config --global user.email "github-actions@github.com"
+        uses: actions/checkout@v5
 
       - name: Download source lists
         run: |
           mkdir -p src
-          curl -s https://raw.githubusercontent.com/hydraponique/roscomvpn-geosite/refs/heads/master/data/whitelist -o src/domains.txt
-          curl -s https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/refs/heads/master/CUSTOM-WHITELIST.txt -o src/ips.txt
+          curl -fsSL --retry 3 \
+            https://raw.githubusercontent.com/hydraponique/roscomvpn-geosite/refs/heads/master/data/whitelist \
+            -o src/domains.txt
+          curl -fsSL --retry 3 \
+            https://raw.githubusercontent.com/hydraponique/roscomvpn-geoip/refs/heads/master/CUSTOM-WHITELIST.txt \
+            -o src/ips.txt
 
       - name: Generate Shadowrocket domain rules
         run: |
-          mkdir -p output
-          cat src/domains.txt \
-            | sed 's/#.*//g' \
-            | sed '/^#/d' \
-            | sed '/^$/d' \
-            | sed -E 's/^domain://g' \
-            | sed 's/\r//g' \
-            | while read dom; do
-                echo "DOMAIN-SUFFIX,$dom,DIRECT"
-              done > output/shadowrocket_domains.conf
+          tr -d '\r' < src/domains.txt \
+            | sed -E 's/#.*//; s/[[:space:]]+@.*$//; s/^[[:space:]]+|[[:space:]]+$//g' \
+            | awk 'NF' \
+            | awk '
+                /^include:/ { next }
+                /^regexp:/  { next }
+                /^full:/    { sub(/^full:/, "");    print "DOMAIN,"         $0 ",DIRECT"; next }
+                /^keyword:/ { sub(/^keyword:/, ""); print "DOMAIN-KEYWORD," $0 ",DIRECT"; next }
+                            { sub(/^domain:/, "");  print "DOMAIN-SUFFIX,"  $0 ",DIRECT" }
+              ' \
+            | sort -u > shadowrocket_domains.conf
 
       - name: Generate Shadowrocket CIDR rules
         run: |
-          cat src/ips.txt \
-            | sed 's/#.*//g' \
-            | sed '/^#/d' \
-            | sed '/^$/d' \
+          tr -d '\r' < src/ips.txt \
+            | sed 's/#.*//' \
             | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?' \
-            | while read ip; do
-                echo "IP-CIDR,$ip,DIRECT"
-              done > output/shadowrocket_cidr.conf
+            | sort -u \
+            | awk '{ print "IP-CIDR," $0 ",DIRECT,no-resolve" }' \
+            > shadowrocket_cidr.conf
 
-      - name: Copy to repo root
+      - name: Sanity check
         run: |
-          cp output/shadowrocket_domains.conf .
-          cp output/shadowrocket_cidr.conf .
+          test -s shadowrocket_domains.conf
+          test -s shadowrocket_cidr.conf
 
-      - name: Commit and Push
+      - name: Commit and push
         run: |
-          git add shadowrocket_domains.conf shadowrocket_cidr.conf || true
-          git commit -m "Auto-update rules" || true
-          git push origin main || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add shadowrocket_domains.conf shadowrocket_cidr.conf
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Auto-update rules"
+            git push
+          fi
